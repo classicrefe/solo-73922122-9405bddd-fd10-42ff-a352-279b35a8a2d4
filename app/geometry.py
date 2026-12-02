@@ -105,3 +105,62 @@ def freed_segments(before: list[str], after: list[str]) -> list[str]:
     """前移后腾出的轨段，保持 before 的顺时针顺序。"""
     after_set = set(after)
     return [seg_id for seg_id in before if seg_id not in after_set]
+
+
+def segment_ranges(seg_ids: Iterable[str], segments: Iterable[dict]) -> list[dict]:
+    """按给定顺序返回段号对应的 [start, end) 坐标快照。"""
+    by_id = {seg["id"]: seg for seg in segments}
+    return [
+        {"start_mm": by_id[seg_id]["start_mm"], "end_mm": by_id[seg_id]["end_mm"]}
+        for seg_id in seg_ids
+        if seg_id in by_id
+    ]
+
+
+def ring_neighbor_segments(
+    segments: Iterable[dict], left_id: str, right_id: str
+) -> tuple[dict, dict]:
+    """校验两段在环线上相邻并返回 (left, right)。
+
+    left 必须是 right 的直接前驱（按 seq 顺时针）。跨环线起点的相邻对
+    （末段, 首段）不允许改界：环线起点固定为 0，移动该分界会把首段起点
+    挪离 0，违反“保留环线起点”的约定。
+    """
+    ordered = sorted(segments, key=lambda s: s["seq"])
+    ids = [seg["id"] for seg in ordered]
+    if left_id not in ids or right_id not in ids:
+        raise ValueError(f"轨段 {left_id} 或 {right_id} 不存在")
+    idx = ids.index(left_id)
+    if idx == len(ids) - 1:
+        raise ValueError(
+            f"轨段 {left_id} 与 {right_id} 跨环线起点相邻，起点固定不可改界"
+        )
+    if ids[idx + 1] != right_id:
+        raise ValueError(f"轨段 {left_id} 与 {right_id} 在环线上不相邻")
+    return ordered[idx], ordered[idx + 1]
+
+
+def move_boundary(
+    segments: list[dict],
+    left_id: str,
+    right_id: str,
+    new_boundary_mm: int,
+) -> list[dict]:
+    """返回改界后的轨段副本：相邻两段分界移到 new_boundary_mm。
+
+    段号、seq 与环线起点不变；只改 left 的 end_mm 与 right 的 start_mm。
+    新分界须严格落在两段合并区间 (left.start_mm, right.end_mm)，
+    改后两段各为正长度。
+    """
+    ordered = sorted(segments, key=lambda s: s["seq"])
+    result = [dict(seg) for seg in ordered]
+    left = next(s for s in result if s["id"] == left_id)
+    right = next(s for s in result if s["id"] == right_id)
+    if not (left["start_mm"] < new_boundary_mm < right["end_mm"]):
+        raise ValueError(
+            f"新分界 {new_boundary_mm} 不在两段合并区间 "
+            f"({left['start_mm']}, {right['end_mm']})，改后两段须各为正长度"
+        )
+    left["end_mm"] = new_boundary_mm
+    right["start_mm"] = new_boundary_mm
+    return result

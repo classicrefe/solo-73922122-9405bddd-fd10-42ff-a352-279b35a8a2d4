@@ -151,3 +151,72 @@ def test_five_segment_simulate_block_and_cross_origin():
     # T2 头 2600 一路空到 S5/S1（T1 占），S5 入口 4000 距离 1400
     others2 = {"S5": "T1", "S1": "T1"}
     assert simulate_move(2600, 1200, 2800, 5000, SEGMENTS_5000, others2) == (1400, "S5")
+
+
+# ---------- 改界几何 ----------
+
+from app.geometry import move_boundary, ring_neighbor_segments
+
+
+def test_neighbor_segments_normal_and_reversed():
+    left, right = ring_neighbor_segments(SEGMENTS_5000, "S2", "S3")
+    assert left["id"] == "S2" and right["id"] == "S3"
+    with pytest.raises(ValueError):
+        ring_neighbor_segments(SEGMENTS_5000, "S3", "S2")   # 方向反了
+    with pytest.raises(ValueError):
+        ring_neighbor_segments(SEGMENTS_5000, "S1", "S3")   # 不相邻
+    with pytest.raises(ValueError):
+        ring_neighbor_segments(SEGMENTS_5000, "S5", "S1")   # 跨起点，起点固定
+
+
+def test_move_boundary_rewrites_only_shared_pair():
+    changed = move_boundary(SEGMENTS_5000, "S2", "S3", 2350)
+    by_id = {s["id"]: s for s in changed}
+    assert by_id["S2"]["start_mm"] == 1000 and by_id["S2"]["end_mm"] == 2350
+    assert by_id["S3"]["start_mm"] == 2350 and by_id["S3"]["end_mm"] == 3000
+    # 其余段与 seq 原样，环线总长不变
+    assert [s["seq"] for s in changed] == [1, 2, 3, 4, 5]
+    assert by_id["S1"] == SEGMENTS_5000[0]
+    assert by_id["S5"] == SEGMENTS_5000[4]
+    assert max(s["end_mm"] for s in changed) == 5000
+    # 原输入未被就地改动
+    assert SEGMENTS_5000[1]["end_mm"] == 2000
+
+
+def test_move_boundary_into_left_segment_grows_left():
+    changed = move_boundary(SEGMENTS_5000, "S2", "S3", 1500)
+    by_id = {s["id"]: s for s in changed}
+    # 分界移进 S3 一侧时 left 变短；移进 S2 一侧时 left 变长，见下
+    assert by_id["S2"]["end_mm"] == 1500
+    changed2 = move_boundary(changed, "S2", "S3", 2600)  # 右段缩短到 400
+    by_id2 = {s["id"]: s for s in changed2}
+    assert by_id2["S2"] == {
+        "id": "S2", "seq": 2, "start_mm": 1000, "end_mm": 2600
+    }
+    assert by_id2["S3"]["end_mm"] == 3000
+
+
+def test_move_boundary_rejects_zero_length():
+    # 贴到合并区间任一端都会让某段长度为 0；负坐标与超出环线同样拒绝
+    # S1[0,1000) 与 S2[1000,2000) 的合并区间为 (0, 2000)
+    for bad in (-1, 0, 2000, 3000):
+        with pytest.raises(ValueError):
+            move_boundary(SEGMENTS_5000, "S1", "S2", bad)
+    # 恰好等于当前分界是合法但无变化的输入（改界前后两段区间相同）
+    assert move_boundary(SEGMENTS_5000, "S1", "S2", 1000)[0]["end_mm"] == 1000
+
+
+def test_move_boundary_zero_overlap_occupancy_after_change():
+    # 分界移到 2600：T2 车头 2600 与 S3 零重叠，只占 S2
+    changed = move_boundary(SEGMENTS_5000, "S2", "S3", 2600)
+    assert occupied_segments(2600, 1200, changed, 5000) == ["S2"]
+    # 分界移到 2400：车头 2600 在 S3 内 200 mm，车身压 S2/S3
+    changed2 = move_boundary(SEGMENTS_5000, "S2", "S3", 2400)
+    assert occupied_segments(2600, 1200, changed2, 5000) == ["S2", "S3"]
+
+
+def test_move_boundary_single_segment_loop_is_self_neighbor():
+    # 单段环线自己与自己相邻：左右段是同一条，移界会把它拆成零长度之一
+    one = [{"id": "ALL", "seq": 1, "start_mm": 0, "end_mm": LOOP}]
+    with pytest.raises(ValueError):
+        move_boundary(one, "ALL", "ALL", 0)

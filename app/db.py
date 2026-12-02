@@ -1,8 +1,13 @@
 """SQLite 持久化层：轨段顺序/长度、列车车长/车头位置、前移流水。
 
 所有连接均启用外键、WAL 与 10 秒忙等待；写事务统一使用 BEGIN IMMEDIATE，
-配合应用层 asyncio.Lock，保证并发前移严格按入账顺序串行提交，
+配合应用层 asyncio.Lock，保证并发前移与改界严格按入账顺序串行提交，
 且进程重启后状态可直接续用。
+
+流水表在旧版字段之外新增三项“入账时点快照”：
+    blocking_start_mm / blocking_end_mm  阻挡段在该笔前移入账时的起止坐标
+    freed_ranges                         腾出段在该笔前移入账时的起止坐标
+旧库启动时用 ALTER TABLE 补齐（新列可空），原有列与旧行数据一概不动。
 """
 from __future__ import annotations
 
@@ -38,9 +43,19 @@ CREATE TABLE IF NOT EXISTS movement_journal (
     freed_segments   TEXT NOT NULL,
     head_before_mm   INTEGER NOT NULL,
     head_after_mm    INTEGER NOT NULL,
-    created_at       TEXT NOT NULL DEFAULT (datetime('now'))
+    created_at       TEXT NOT NULL DEFAULT (datetime('now')),
+    blocking_start_mm INTEGER,
+    blocking_end_mm   INTEGER,
+    freed_ranges      TEXT
 );
 """
+
+# 旧库缺失的列；全部可空，旧流水补列后原字段照旧、新字段为 NULL。
+JOURNAL_MIGRATION_COLUMNS = (
+    ("blocking_start_mm", "INTEGER"),
+    ("blocking_end_mm", "INTEGER"),
+    ("freed_ranges", "TEXT"),
+)
 
 
 class ShuntError(Exception):
@@ -66,7 +81,7 @@ def connect(database: str | None = None) -> sqlite3.Connection:
 
 @contextmanager
 def immediate_tx(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
-    """立即加写锁的事务上下文。"""
+    """立即加写锁的事务上下文；异常即回滚（改界冲突退回原段界依赖此语义）。"""
     conn.execute("BEGIN IMMEDIATE")
     try:
         yield conn
@@ -77,9 +92,22 @@ def immediate_tx(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
         conn.commit()
 
 
+def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    return {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+
+
+def migrate_journal(conn: sqlite3.Connection) -> None:
+    """给旧库的 movement_journal 补新列；已存在则跳过。"""
+    existing = _table_columns(conn, "movement_journal")
+    for name, ddl in JOURNAL_MIGRATION_COLUMNS:
+        if name not in existing:
+            conn.execute(f"ALTER TABLE movement_journal ADD COLUMN {name} {ddl}")
+
+
 def init_db(conn: sqlite3.Connection) -> None:
-    """建表并做静态一致性校验。"""
+    """建表（旧库原地升级）并做静态一致性校验。"""
     conn.executescript(SCHEMA)
+    migrate_journal(conn)
     segments = load_segments(conn)
     if segments:
         validate_segments(segments)
@@ -148,6 +176,30 @@ def occupancy_map(conn: sqlite3.Connection, segments: list[dict], loop: int) -> 
             owners[seg_id] = train["id"]
         result[train["id"]] = occ
     return result
+
+
+def occupancy_with_conflicts(
+    trains: list[dict], segments: list[dict], loop: int
+) -> tuple[dict[str, list[str]], list[str]]:
+    """按给定车位置与段界重算占段；返回 (占段图, 冲突段号列表)，不抛异常。
+
+    用于改界预演：冲突段号即“改界后会被两车同时正长度占用”的轨段。
+    """
+    from .geometry import occupied_segments
+
+    result: dict[str, list[str]] = {}
+    owners: dict[str, str] = {}
+    conflicts: list[str] = []
+    for train in trains:
+        occ = occupied_segments(
+            train["head_mm"], train["length_mm"], segments, loop
+        )
+        result[train["id"]] = occ
+        for seg_id in occ:
+            if seg_id in owners and seg_id not in conflicts:
+                conflicts.append(seg_id)
+            owners.setdefault(seg_id, train["id"])
+    return result, conflicts
 
 
 def reset(conn: sqlite3.Connection) -> None:
