@@ -1,0 +1,16 @@
+services:
+  shunt:
+    build: .
+    image: loop-shunt:latest
+    container_name: loop-shunt
+    ports:
+      - "8000:8000"
+    environment:
+      SHUNT_DB: /data/shunt.db
+      ALLOW_RESET: "true"
+    volumes:
+      - shunt-data:/data
+    restart: unless-stopped
+
+volumes:
+  shunt-data:
